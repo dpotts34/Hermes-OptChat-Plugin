@@ -283,7 +283,7 @@ class Worker:
         with self.changed:
             observed = self.completed_nodes
         self.check_cancelled(cancelled)
-        self.store.seal(end)
+        self.store.seal(end,cancelled=cancelled)
         end = self.store.unit_end(end)
         self.store.prepare(end,next_message=True)
         return self.wait_for_view(end,progress=progress,cancelled=cancelled,_observed=observed)

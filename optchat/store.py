@@ -4,6 +4,7 @@ from contextlib import nullcontext
 import hashlib
 import heapq
 import json
+from itertools import groupby
 import sqlite3
 import threading
 import time
@@ -301,7 +302,7 @@ class Store:
                 raise RuntimeError("A sealed turn crosses the current input; archive boundary is inconsistent")
             return self.db.execute("SELECT coalesce(max(l.id)+1,0) FROM leaves l JOIN active_units u ON u.id=l.id WHERE l.event_stop<=?",(event_end,)).fetchone()[0]
 
-    def seal(self, end):
+    def seal(self, end, *, cancelled=None):
         """Seal prior turns, including a recovered interrupted turn, never the live suffix."""
         if self.settings.summary_boundary == "event":
             return
@@ -314,20 +315,28 @@ class Store:
                     JOIN active_units u ON u.id=l.id""")}
                 active = self.db.execute("SELECT value FROM meta WHERE key='active_start'").fetchone()
                 active = int(active[0]) if active else end
-                events = [dict(r) for r in self.db.execute(
-                    "SELECT e.* FROM events e JOIN active_events a ON a.event=e.id JOIN event_order o ON o.event=e.id WHERE e.id<? ORDER BY o.ordinal", (end,))
-                    if r["id"] not in covered]
-                groups, group = [], []
-                for event in events:
+                def uncovered_events():
+                    rows = self.db.execute("""SELECT a.event FROM active_events a JOIN event_order o
+                        ON o.event=a.event WHERE a.event<? ORDER BY o.ordinal""", (end,))
+                    for index, (event_id,) in enumerate(rows):
+                        if index % 128 == 0 and cancelled is not None and cancelled():
+                            raise KeyboardInterrupt("OptChat context preparation cancelled")
+                        if event_id not in covered:
+                            yield self.db.execute("SELECT id,kind,text FROM events WHERE id=?", (event_id,)).fetchone()
+
+                previous_id, group_id = None, 0
+
+                def group_key(event):
                     # A withdrawn version is a real gap, never part of a new leaf.
-                    if group and (event["id"] != group[-1]["id"]+1 or event["id"] == active or event["kind"] == "user" and event["id"] < active):
-                        groups.append(group)
-                        group = []
-                    group.append(event)
-                if group:
-                    groups.append(group)
+                    nonlocal previous_id, group_id
+                    event_id, kind = event["id"], event["kind"]
+                    if previous_id is None or event_id != previous_id+1 or event_id == active or kind == "user" and event_id < active:
+                        group_id += 1
+                    previous_id = event_id
+                    return group_id
+
                 leaf_id = self.leaf_total
-                for group in groups:
+                for _, group in groupby(uncovered_events(), group_key):
                     for span in turn_chunks(group,self.settings.turn_source_bytes,self.settings.tool_chars):
                         self.db.execute("INSERT INTO leaves VALUES (?,?,?,?,?,?)",(leaf_id,*span))
                         self.db.execute("INSERT INTO active_units VALUES (?)",(leaf_id,))
@@ -336,9 +345,9 @@ class Store:
                         if self.settings.compression_policy == "eager":
                             self.db.execute("INSERT INTO jobs VALUES (?,1)",(leaf_id,))
                         leaf_id += 1
+                if leaf_id != self.leaf_total:
+                    self.order_units()
             self.leaf_total = leaf_id
-            with self.db:
-                self.order_units()
             self.message_boundary()
 
     def start_turn(self, event_start):
@@ -997,6 +1006,6 @@ class Store:
                 "FROM events e JOIN active_events a ON a.event=e.id "
                 "WHERE e.id>? AND instr(lower(e.text),lower(?))>0 ORDER BY e.id LIMIT ?", (query,after,query,limit))]
 
-    def sync_hermes(self, home, session, before_row=None):
+    def sync_hermes(self, home, session, before_row=None, *, progress=None, cancelled=None):
         from .identity import sync
-        return sync(self, home, session, before_row)
+        return sync(self, home, session, before_row, progress=progress, cancelled=cancelled)

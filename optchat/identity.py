@@ -126,7 +126,86 @@ def connect_snapshot(path):
     return conn
 
 
-def current_rows(conn, session, before_row=None):
+def _check_resume_cancelled(cancelled):
+    if cancelled is not None and cancelled():
+        raise RuntimeError("Memory restore was cancelled")
+
+
+def _durable_checkpoint(conn, session, identity, cancelled, cursor_id, new_uids):
+    """Fingerprint row order and visibility without decoding any historical payloads."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+    if "transcript_revision" not in columns:
+        return None  # older Hermes: never reuse an unverifiable checkpoint
+    trigger = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='messages_transcript_revision_update'"
+    ).fetchone()
+    if not trigger or "content" not in trigger[0] or "transcript_revision" not in trigger[0]:
+        return None
+    row = conn.execute("SELECT transcript_revision FROM sessions WHERE id=?", (session,)).fetchone()
+    if not row:
+        return None
+    digest = hashlib.sha256()
+    prefix = hashlib.sha256()
+    last_id = 0
+    collision = False
+    cursor = conn.execute(
+        """SELECT id,message_uid,active,compacted,absorbed_message_uids,tool_call_uids,tool_call_uid,timestamp
+           FROM messages WHERE session_id=? ORDER BY id""", (session,)
+    )
+    while batch := cursor.fetchmany(128):
+        _check_resume_cancelled(cancelled)
+        for record in batch:
+            last_id = record[0]
+            encoded = dumps(tuple(record)).encode("utf-8")
+            digest.update(encoded)
+            if last_id <= cursor_id:
+                prefix.update(encoded)
+                if new_uids and (record[1] in new_uids or new_uids.intersection(
+                    absorbed({"absorbed_message_uids": record[4]})
+                )):
+                    collision = True
+    return [session, list(identity), row[0], last_id, digest.hexdigest()], prefix.hexdigest(), collision
+
+
+def _appended_rows(conn, session, after, before_row=None):
+    return conn.execute(
+        "SELECT * FROM messages WHERE session_id=? AND id>? AND (? IS NULL OR id<?) ORDER BY id",
+        (session, after, before_row, before_row),
+    )
+
+
+def _append_witnesses(store, conn, session, after, cancelled):
+    """Conservatively prove a small suffix cannot replace, hide, or reorder an older event."""
+    if not conn.execute("SELECT 1 FROM messages WHERE session_id=? AND id>? LIMIT 1", (session, after)).fetchone():
+        return set()
+    uids, parts = set(), set()
+    for index, record in enumerate(_appended_rows(conn, session, after)):
+        _check_resume_cancelled(cancelled)
+        if index >= 128:
+            return None
+        row = dict(record)
+        message_uid = uid(row.get("message_uid"))
+        if not eligible(row) or absorbed(row) or (message_uid and message_uid in uids):
+            return None
+        if message_uid:
+            uids.add(message_uid)
+        for _, logical, *_ in components(row):
+            if logical in parts or store.db.execute(
+                "SELECT 1 FROM identities WHERE logical=? LIMIT 1", (logical,)
+            ).fetchone():
+                return None
+            parts.add(logical)
+    return uids
+
+
+def _saved_checkpoint(store, session, identity):
+    saved = store.db.execute("SELECT value FROM meta WHERE key='hermes_checkpoint'").fetchone()
+    value = decoded(saved[0]) if saved else None
+    return (value if isinstance(value, list) and len(value) == 5
+            and value[:2] == [session, list(identity)] and type(value[3]) is int else None)
+
+
+def current_rows(conn, session, before_row=None, cancelled=None):
     """Stream one current visible version per uid, retaining physical-row witnesses.
 
     The first pass reads only identity/state columns, not large tool payloads. Both
@@ -135,7 +214,10 @@ def current_rows(conn, session, before_row=None):
     columns = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
     fields = [name for name in ("id", "message_uid", "active", "compacted", "absorbed_message_uids") if name in columns]
     latest, first, removed = {}, {}, {}
-    for record in conn.execute(f"SELECT {','.join(fields)} FROM messages WHERE session_id=? ORDER BY id", (session,)):
+    for index, record in enumerate(conn.execute(
+            f"SELECT {','.join(fields)} FROM messages WHERE session_id=? ORDER BY id", (session,))):
+        if index % 128 == 0:
+            _check_resume_cancelled(cancelled)
         row = dict(record)
         logical = logical_message(row)
         first.setdefault(logical, row["id"])
@@ -158,7 +240,7 @@ def current_rows(conn, session, before_row=None):
             yield row, False
 
 
-def sync(store, home, session, before_row=None):
+def sync(store, home, session, before_row=None, *, progress=None, cancelled=None):
     path = Path(home).resolve() / "state.db"
     if not path.exists():
         return
@@ -172,6 +254,7 @@ def sync(store, home, session, before_row=None):
             store._hermes_readers[str(path)] = cached
         conn = cached[1]
         revision = conn.execute("PRAGMA data_version").fetchone()[0]
+        _check_resume_cancelled(cancelled)
         key = (str(path), identity, session, revision, before_row)
         if store._sync_key == key:
             return
@@ -179,10 +262,32 @@ def sync(store, home, session, before_row=None):
         old_leaf_total = store.leaf_total
         try:
             conn.execute("BEGIN")
+            saved = _saved_checkpoint(store, session, identity)
+            after = saved[3] if saved else 0
+            witnesses = (_append_witnesses(store, conn, session, after, cancelled)
+                         if saved and (before_row is None or before_row > after) else None)
+            state = _durable_checkpoint(conn, session, identity, cancelled, after, witnesses)
+            checkpoint = state[0] if state else None
+            append_only = bool(witnesses is not None and state and saved[2] == checkpoint[2]
+                               and saved[4] == state[1] and not state[2])
+            if append_only and (checkpoint == saved or before_row is not None and not conn.execute(
+                "SELECT 1 FROM messages WHERE session_id=? AND id>? AND id<? LIMIT 1",
+                (session, after, before_row),
+            ).fetchone()):
+                conn.rollback()
+                store._sync_key = key
+                return
             store._syncing = True
             with store.db:
+                store.db.execute("DELETE FROM meta WHERE key='hermes_checkpoint'")
                 active = {}
-                for row, selected in current_rows(conn, session, before_row):
+                rows = ((dict(row), True) for row in _appended_rows(conn, session, after, before_row)) if append_only else (
+                    current_rows(conn, session, before_row, cancelled))
+                for index, (row, selected) in enumerate(rows, 1):
+                    if index % 128 == 0:
+                        _check_resume_cancelled(cancelled)
+                        if progress is not None:
+                            progress(f"Restoring memory: checked {index} transcript rows")
                     if before_row is not None and row["id"] >= before_row:
                         continue
                     if not eligible(row):
@@ -232,7 +337,11 @@ def sync(store, home, session, before_row=None):
                                     DO UPDATE SET provider_id=excluded.provider_id,row_id=excluded.row_id,ordinal=excluded.ordinal
                                     WHERE tool_occurrences.provider_id<>excluded.provider_id OR tool_occurrences.row_id<>excluded.row_id
                                     OR tool_occurrences.ordinal<>excluded.ordinal""", (occurrence,provider_id,row["id"],position))
-                store.reconcile_active([event for _,event in active.values()])
+                _check_resume_cancelled(cancelled)
+                if not append_only:
+                    store.reconcile_active([event for _,event in active.values()])
+                if checkpoint is not None and before_row is None:
+                    store.db.execute("INSERT INTO meta VALUES ('hermes_checkpoint',?)", (dumps(checkpoint),))
             conn.rollback()
         except BaseException:
             store.db.rollback()

@@ -51,6 +51,8 @@ def _release_when_idle(entry, settings):
                 return
             quiet = time.monotonic() - entry.touched
             turn = any(engine.turn is not None for engine in list(entry.engines))
+            if any(getattr(engine, "_restoring", False) for engine in entry.engines):
+                continue
         if quiet < settings.idle_release_seconds:
             continue
         overdue = quiet >= settings.idle_release_max_seconds
@@ -59,6 +61,8 @@ def _release_when_idle(entry, settings):
         with STATE.lock:
             # Recheck under the lock: a use that touched it meanwhile keeps the writer.
             if STATE.writers.get(entry.key) is not entry or time.monotonic() - entry.touched < settings.idle_release_seconds:
+                continue
+            if any(getattr(engine, "_restoring", False) for engine in entry.engines):
                 continue
             entry.worker.stop.set()
         logger.info("OptChat released the idle archive of session %s for other Hermes apps", entry.key[1])
@@ -276,6 +280,7 @@ class OptChatEngine(ContextEngine):
         self.cache_head = None
         self.progress = None
         self.cancelled = None
+        self._restoring = False
 
     def clone_for_agent(self):
         clone = OptChatEngine(self.settings,self.summarizer)
@@ -335,13 +340,13 @@ class OptChatEngine(ContextEngine):
             if memory.get("memory_enabled",True) or memory.get("user_profile_enabled",True) or memory.get("provider","none") not in ("none","", "default","builtin"):
                 raise RuntimeError("Set memory.memory_enabled=false, user_profile_enabled=false, provider=none for OptChat")
             self.problem = None
-            self.writer()
+            self.writer(progress=kwargs.get("restore_progress"), cancelled=kwargs.get("restore_cancelled"))
         except ArchiveInUse:
             pass  # another Hermes app has this chat open; the next use reopens it once released
         except Exception as exc:
             self.problem = str(exc)
 
-    def writer(self):
+    def writer(self, *, progress=None, cancelled=None):
         """This session's open archive writer, reopened after an idle release; raises ArchiveInUse
         while another Hermes app holds it."""
         worker = self.worker
@@ -362,7 +367,8 @@ class OptChatEngine(ContextEngine):
                 if entry is not None and not entry.worker.stop.is_set():
                     entry.engines.add(self)
                     entry.touched = time.monotonic()
-                    STATE.engines[key] = self
+                    if not self._restoring:
+                        STATE.engines[key] = self
                     attached, self.worker = self.worker is not entry.worker, entry.worker
                     break
                 closing = entry.worker if entry is not None else None
@@ -375,18 +381,19 @@ class OptChatEngine(ContextEngine):
                 with STATE.lock:
                     if STATE.writers.get(key) is not None:
                         continue  # another engine of this process opened it meanwhile
-                self._open_writer(key)
+                self._open_writer(key, progress=progress, cancelled=cancelled)
                 return self.worker
         if attached:
-            with self.worker.store.lock:
-                self.worker.store.budget = self.history_budget()
-            if isinstance(self.worker.summarize,HostSummary):
-                self.worker.summarize.update_runtime(dict(self.runtime,session_id=self.session))
-            self.worker.store.sync_hermes(self.home,self.session)
+            if not self._restoring:
+                with self.worker.store.lock:
+                    self.worker.store.budget = self.history_budget()
+                if isinstance(self.worker.summarize,HostSummary):
+                    self.worker.summarize.update_runtime(dict(self.runtime,session_id=self.session))
+            self.worker.store.sync_hermes(self.home,self.session,progress=progress,cancelled=cancelled)
             self.worker.notify()
         return self.worker
 
-    def _open_writer(self, key):
+    def _open_writer(self, key, *, progress=None, cancelled=None):
         try:
             store = Store(Path(self.home)/"optchat",self.session,self.history_budget(),self.settings)
         except ArchiveInUse:
@@ -395,7 +402,7 @@ class OptChatEngine(ContextEngine):
             raise ArchiveInUse(f"This chat's memory is open in another Hermes app (Desktop, or the gateway Hermex uses); {release}") from None
         try:
             fn = self.summarizer or HostSummary(dict(self.runtime,session_id=self.session),self.settings)
-            store.sync_hermes(self.home,self.session)
+            store.sync_hermes(self.home,self.session,progress=progress,cancelled=cancelled)
             worker = Worker(store,self.settings,fn,on_close=lambda done: _release_writer(key,done))
         except BaseException:
             store.close()
@@ -404,11 +411,37 @@ class OptChatEngine(ContextEngine):
         with STATE.lock:
             STATE.writers[key] = entry
             self.worker = worker
-            STATE.engines[key] = self
+            if not self._restoring:
+                STATE.engines[key] = self
         if self.settings.idle_release_seconds:
             threading.Thread(target=_release_when_idle,args=(entry,self.settings),
                              name="optchat-idle-"+self.session[:12],daemon=True).start()
         worker.notify()
+
+    def prepare_bounded_resume(self, session_id, *, persistence, progress=None, cancelled=None):
+        """Reconcile and settle this archive without attaching the temporary engine to turn hooks."""
+        from hermes_constants import get_hermes_home
+
+        home = Path(get_hermes_home()).resolve()
+        if home != Path(persistence.scope.profile_dir).resolve() or not (home/"state.db").is_file():
+            raise OptChatUnavailable("Cannot restore memory without the matching Hermes transcript")
+        self._restoring = True
+        try:
+            self.on_session_start(session_id,hermes_home=home,restore_progress=progress,restore_cancelled=cancelled)
+            worker = self.writer(progress=progress,cancelled=cancelled)
+            worker.store.sync_hermes(home,session_id,progress=progress,cancelled=cancelled)
+            worker.settle(worker.store.count(),progress=progress,cancelled=cancelled)
+        except KeyboardInterrupt as exc:
+            raise OptChatUnavailable("Memory restore was cancelled; reopen the chat to retry") from exc
+        except Exception as exc:
+            raise OptChatUnavailable(f"Could not restore OptChat memory: {exc}") from exc
+        finally:
+            with STATE.lock:
+                if (entry := STATE.writers.get((self.home,self.session))) is not None:
+                    entry.engines.discard(self)
+                    entry.touched = time.monotonic()
+                self._restoring = False
+                self.worker = None
 
     def begin_turn(self, turn_id, conversation_history, **kwargs):
         self.turn = turn_id
